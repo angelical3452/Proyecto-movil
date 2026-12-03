@@ -1,5 +1,8 @@
+import 'dart:io';
+
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'dart:convert';
 import '../models/Perfil.dart';
 
 class AuthService {
@@ -16,6 +19,11 @@ class AuthService {
   User? get usuarioActual => _auth.currentUser;
   Stream<User?> get estadoAuth => _auth.authStateChanges();
 
+  /// true si la cuenta tiene contraseña (no es solo Microsoft)
+  bool get tienePassword =>
+      _auth.currentUser?.providerData.any((p) => p.providerId == 'password') ??
+      false;
+
   // ───────────────────────── REGISTRO ─────────────────────────
 
   Future<Map<String, dynamic>?> registrar({
@@ -24,6 +32,8 @@ class AuthService {
     required String usuario,
     bool rol = false,
   }) async {
+    correo = correo.trim().toLowerCase();
+
     final cred = await _auth.createUserWithEmailAndPassword(
       email: correo,
       password: password,
@@ -43,7 +53,36 @@ class AuthService {
       rethrow;
     }
 
+    // Si un docente ya lo había matriculado desde un Excel, se vincula ahora
+    await _vincularPreregistro(uid, correo);
+
     return obtenerPerfil();
+  }
+
+  /// Si existe Preregistros/{correo}, completa el uid en cada
+  /// Asignaturas/{id}/Estudiantes/{correo} y borra el preregistro.
+  /// Es "best effort": si falla no debe impedir el registro.
+  Future<void> _vincularPreregistro(String uid, String correo) async {
+    try {
+      final ref = _db.collection('Preregistros').doc(correo.toLowerCase());
+      final snap = await ref.get();
+      if (!snap.exists) return;
+
+      final ids = List<String>.from(snap.data()?['asignaturas'] ?? const []);
+      final batch = _db.batch();
+      for (final id in ids) {
+        batch.update(
+          _db
+              .collection('Asignaturas')
+              .doc(id)
+              .collection('Estudiantes')
+              .doc(correo.toLowerCase()),
+          {'uid': uid, 'vinculado': true},
+        );
+      }
+      batch.delete(ref);
+      await batch.commit();
+    } catch (_) {}
   }
 
   /// Crea Usuarios/{uid} y reserva nombresUsuario/{usuario} en una
@@ -70,6 +109,8 @@ class AuthService {
         'correo': correo,
         'rol': rol,
         'usuario': usuario,
+        'tema': 'claro',
+        'recordatorios': true,
       });
     });
   }
@@ -155,13 +196,120 @@ class AuthService {
 
       await _guardarPerfil(
         uid: user.uid,
-        correo: correo,
+        correo: correo.toLowerCase(),
         usuario: nombre,
         rol: false,
       );
+      await _vincularPreregistro(user.uid, correo);
     }
 
     return obtenerPerfil();
+  }
+
+  // ───────────────────────── CONFIGURACIÓN ─────────────────────────
+
+  /// Cambia el nombre de usuario de forma atómica:
+  /// reserva el nuevo, libera el anterior y actualiza el perfil.
+  Future<void> actualizarUsuario(String nuevo) async {
+    final user = _auth.currentUser;
+    if (user == null) {
+      throw FirebaseAuthException(code: 'user-not-found');
+    }
+    final uid = user.uid;
+
+    await _db.runTransaction((tx) async {
+      final refUsuario = _usuarios.doc(uid);
+      final refNuevo = _nombres.doc(nuevo);
+
+      // En transacciones, todas las lecturas van antes de las escrituras
+      final snapUsuario = await tx.get(refUsuario);
+      final snapNuevo = await tx.get(refNuevo);
+      final actual = snapUsuario.data()?['usuario'] as String?;
+
+      if (actual == nuevo) return;
+      if (snapNuevo.exists) {
+        throw FirebaseAuthException(
+          code: 'username-already-in-use',
+          message: 'Ese nombre de usuario ya está en uso',
+        );
+      }
+
+      tx.set(refNuevo, {'uid': uid, 'correo': user.email});
+      if (actual != null) tx.delete(_nombres.doc(actual));
+      tx.update(refUsuario, {'usuario': nuevo});
+    });
+  }
+
+  /// Reautentica con la contraseña actual y luego la cambia.
+  Future<void> cambiarPassword({
+    required String actual,
+    required String nueva,
+  }) async {
+    final user = _auth.currentUser;
+    if (user == null || user.email == null) {
+      throw FirebaseAuthException(code: 'user-not-found');
+    }
+    final cred = EmailAuthProvider.credential(
+      email: user.email!,
+      password: actual,
+    );
+    await user.reauthenticateWithCredential(cred);
+    await user.updatePassword(nueva);
+  }
+
+  /// Sube la foto a Storage (fotos/{uid}) y guarda la URL en el perfil.
+
+  /// Guarda la fotografía directamente en Usuarios/{uid}.
+  Future<String> subirFoto(File archivo) async {
+    final user = _auth.currentUser;
+
+    if (user == null) {
+      throw FirebaseAuthException(code: 'user-not-found');
+    }
+
+    // Convertir la imagen a Base64.
+    final bytes = await archivo.readAsBytes();
+    final imagenBase64 = base64Encode(bytes);
+
+    // Firestore permite documentos de máximo 1 MiB.
+    // Dejamos margen para los demás campos del perfil.
+    if (imagenBase64.length > 900 * 1024) {
+      throw Exception(
+        'La imagen es demasiado grande para guardarla en Firestore.',
+      );
+    }
+
+    // Guardar sin sobrescribir los demás datos del usuario.
+    await _usuarios.doc(user.uid).update({'fotoBase64': imagenBase64});
+
+    return imagenBase64;
+  }
+
+  /// Elimina únicamente la fotografía del perfil.
+  Future<void> eliminarFoto() async {
+    final user = _auth.currentUser;
+
+    if (user == null) {
+      throw FirebaseAuthException(code: 'user-not-found');
+    }
+
+    await _usuarios.doc(user.uid).update({'fotoBase64': FieldValue.delete()});
+  }
+
+  Future<void> guardarTema(bool oscuro) {
+    final uid = _auth.currentUser!.uid;
+    return _usuarios.doc(uid).update({'tema': oscuro ? 'oscuro' : 'claro'});
+  }
+
+  Future<void> guardarPreferencias({
+    required bool oscuro,
+    required bool recordatorios,
+  }) {
+    final uid = _auth.currentUser!.uid;
+    return _usuarios.doc(uid).update({
+      'tema': oscuro ? 'oscuro' : 'claro',
+      'recordatorios': recordatorios,
+    });
   }
 
   // ───────────────────────── OTROS ─────────────────────────
@@ -174,7 +322,7 @@ class AuthService {
     final doc = await _usuarios.doc(uid).get();
     return doc.data();
   }
-  
+
   Stream<Perfil?> perfilActual() {
     return _auth.authStateChanges().asyncExpand((user) {
       if (user == null) return Stream.value(null);
@@ -202,6 +350,8 @@ class AuthService {
       case 'wrong-password':
       case 'user-not-found':
         return 'Usuario o contraseña incorrectos';
+      case 'requires-recent-login':
+        return 'Por seguridad, cierra sesión y vuelve a entrar';
       case 'too-many-requests':
         return 'Demasiados intentos. Intenta más tarde';
       case 'network-request-failed':

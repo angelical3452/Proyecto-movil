@@ -1,4 +1,13 @@
+import 'dart:io';
+
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
+
+import 'dart:convert';
+
+import '../services/auth_service.dart';
+import '../services/theme_controller.dart';
 
 class ConfiguracionScreen extends StatefulWidget {
   const ConfiguracionScreen({super.key});
@@ -8,16 +17,48 @@ class ConfiguracionScreen extends StatefulWidget {
 }
 
 class _ConfiguracionScreenState extends State<ConfiguracionScreen> {
-  final _nameController = TextEditingController(text: 'Prof. Carlos Mendoza');
-  final _currentPassController = TextEditingController(text: '••••••••••••');
+  final _auth = AuthService();
+
+  final _nameController = TextEditingController();
+  final _currentPassController = TextEditingController();
   final _newPassController = TextEditingController();
   final _confirmPassController = TextEditingController();
 
   bool _hideCurrent = true;
   bool _hideNew = true;
   bool _hideConfirm = true;
+
+  // Estado editable
   bool _isDark = false;
   bool _reminders = true;
+
+  // Valores guardados (para detectar cambios y poder descartar)
+  String _usuarioOriginal = '';
+
+  String? _fotoBase64;
+  String _rolLabel = 'Usuario';
+
+  bool _cargando = true;
+  bool _guardando = false;
+  bool _subiendoFoto = false;
+  bool _cambiandoPass = false;
+
+  // ───────────── paleta que respeta claro/oscuro ─────────────
+  bool get _dark => Theme.of(context).brightness == Brightness.dark;
+  Color get _cardColor => _dark ? const Color(0xFF1E2420) : Colors.white;
+  Color get _text => _dark ? const Color(0xFFECEFEA) : const Color(0xFF1C1C1C);
+  Color get _muted => _dark ? const Color(0xFFA9B0A8) : const Color(0xFF555B55);
+  Color get _fieldColor =>
+      _dark ? const Color(0xFF2A312C) : const Color(0xFFF1F2EC);
+  Color get _chip => _dark ? const Color(0xFF2A312C) : const Color(0xFFE4E7E1);
+  Color get _green => _dark ? const Color(0xFF6FD98A) : const Color(0xFF005A2B);
+  static const _okGreen = Color(0xFF00843D);
+
+  @override
+  void initState() {
+    super.initState();
+    _cargar();
+  }
 
   @override
   void dispose() {
@@ -28,29 +69,444 @@ class _ConfiguracionScreenState extends State<ConfiguracionScreen> {
     super.dispose();
   }
 
+  // ───────────────────────── Acciones ─────────────────────────
+
+  Future<void> _cargar() async {
+    try {
+      final perfil = await _auth.obtenerPerfil();
+      if (!mounted) return;
+      setState(() {
+        _usuarioOriginal = (perfil?['usuario'] as String?) ?? '';
+        _nameController.text = _usuarioOriginal;
+        _fotoBase64 = perfil?['fotoBase64'] as String?;
+        _isDark = perfil?['tema'] == 'oscuro';
+        _reminders = (perfil?['recordatorios'] as bool?) ?? true;
+        _rolLabel = (perfil?['rol'] == true) ? 'Docente' : 'Usuario';
+      });
+      ThemeController.setDark(_isDark);
+    } catch (_) {
+      _msg('No se pudo cargar tu perfil', error: true);
+    } finally {
+      if (mounted) setState(() => _cargando = false);
+    }
+  }
+
+  void _msg(String texto, {bool error = false}) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(texto),
+          backgroundColor: error ? const Color(0xFFC4001D) : _okGreen,
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+  }
+
+  Future<void> _subirFoto() async {
+    final x = await ImagePicker().pickImage(
+      source: ImageSource.gallery,
+      maxWidth: 512,
+      maxHeight: 512,
+      imageQuality: 60,
+    );
+
+    if (x == null) return;
+
+    final file = File(x.path);
+
+    setState(() => _subiendoFoto = true);
+
+    try {
+      final imagen = await _auth.subirFoto(file);
+
+      if (!mounted) return;
+
+      setState(() => _fotoBase64 = imagen);
+      _msg('Foto actualizada correctamente');
+    } catch (e) {
+      if (!mounted) return;
+
+      _msg(
+        e.toString().contains('demasiado grande')
+            ? 'La imagen es demasiado grande. Selecciona otra.'
+            : 'No se pudo guardar la fotografía',
+        error: true,
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _subiendoFoto = false);
+      }
+    }
+  }
+
+  Future<void> _eliminarFoto() async {
+    if (_fotoBase64 == null) return;
+
+    setState(() => _subiendoFoto = true);
+
+    try {
+      await _auth.eliminarFoto();
+
+      if (!mounted) return;
+
+      setState(() => _fotoBase64 = null);
+      _msg('Foto eliminada correctamente');
+    } catch (_) {
+      _msg('No se pudo eliminar la foto', error: true);
+    } finally {
+      if (mounted) {
+        setState(() => _subiendoFoto = false);
+      }
+    }
+  }
+
+  Future<void> _cambiarPassword() async {
+    final actual = _currentPassController.text;
+    final nueva = _newPassController.text;
+    final confirmar = _confirmPassController.text;
+
+    if (actual.isEmpty || nueva.isEmpty || confirmar.isEmpty) {
+      _msg('Completa los tres campos de contraseña', error: true);
+      return;
+    }
+    if (!_hasMinLength || !_hasAlphanumeric) {
+      _msg('La nueva contraseña no cumple los requisitos', error: true);
+      return;
+    }
+    if (nueva != confirmar) {
+      _msg('Las contraseñas nuevas no coinciden', error: true);
+      return;
+    }
+    if (nueva == actual) {
+      _msg('La nueva contraseña debe ser distinta a la actual', error: true);
+      return;
+    }
+
+    setState(() => _cambiandoPass = true);
+    try {
+      await _auth.cambiarPassword(actual: actual, nueva: nueva);
+      _currentPassController.clear();
+      _newPassController.clear();
+      _confirmPassController.clear();
+      _msg('Contraseña actualizada');
+    } on FirebaseAuthException catch (e) {
+      _msg(AuthService.mensajeError(e), error: true);
+    } catch (_) {
+      _msg('No se pudo actualizar la contraseña', error: true);
+    } finally {
+      if (mounted) setState(() => _cambiandoPass = false);
+    }
+  }
+
+  Future<void> _guardar() async {
+    final nombre = _nameController.text.trim();
+    if (nombre.isEmpty || nombre.contains('/')) {
+      _msg('Nombre de usuario inválido', error: true);
+      return;
+    }
+
+    setState(() => _guardando = true);
+    try {
+      if (nombre != _usuarioOriginal) {
+        await _auth.actualizarUsuario(nombre);
+        _usuarioOriginal = nombre;
+      }
+      await _auth.guardarPreferencias(
+        oscuro: _isDark,
+        recordatorios: _reminders,
+      );
+      _msg('Cambios guardados');
+    } on FirebaseAuthException catch (e) {
+      _msg(AuthService.mensajeError(e), error: true);
+    } catch (_) {
+      _msg('No se pudieron guardar los cambios', error: true);
+    } finally {
+      if (mounted) setState(() => _guardando = false);
+    }
+  }
+
+  void _descartar() => Navigator.of(context).maybePop();
+
+  Future<void> _elegirTema(bool oscuro) async {
+    if (oscuro == _isDark) return;
+    final anterior = _isDark;
+
+    setState(() => _isDark = oscuro);
+    ThemeController.setDark(oscuro);
+
+    try {
+      await _auth.guardarTema(oscuro);
+    } catch (_) {
+      // si falla el guardado, se revierte
+      if (!mounted) return;
+      setState(() => _isDark = anterior);
+      ThemeController.setDark(anterior);
+      _msg('No se pudo guardar el tema', error: true);
+    }
+  }
+
+  // ───────────────────────── Validación de contraseña ─────────────────────────
+
+  String get _newPass => _newPassController.text;
+  bool get _hasMinLength => _newPass.length >= 8;
+  bool get _hasAlphanumeric =>
+      RegExp(r'[A-Za-z]').hasMatch(_newPass) &&
+      RegExp(r'[0-9]').hasMatch(_newPass);
+  int get _strength => _newPass.isEmpty
+      ? 0
+      : (_hasMinLength ? 1 : 0) +
+            (_hasAlphanumeric ? 1 : 0) +
+            (_newPass.length >= 12 ? 1 : 0);
+  String get _strengthLabel =>
+      const ['Sin evaluar', 'Débil', 'Media', 'Fuerte'][_strength];
+
+  // ───────────────────────── Helpers de UI ─────────────────────────
+
+  Widget _card(Widget child) => Container(
+    padding: const EdgeInsets.all(16),
+    decoration: BoxDecoration(
+      color: _cardColor,
+      borderRadius: BorderRadius.circular(10),
+      boxShadow: const [
+        BoxShadow(
+          color: Color(0x14000000),
+          blurRadius: 8,
+          offset: Offset(0, 2),
+        ),
+      ],
+    ),
+    child: child,
+  );
+
+  Widget _label(String t) => Text(
+    t,
+    style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: _text),
+  );
+
+  Widget _sectionTitle(String titulo, String lado, {bool ladoVerde = false}) =>
+      Row(
+        children: [
+          Icon(Icons.circle, size: 10, color: _green),
+          const SizedBox(width: 8),
+          Text(
+            titulo,
+            style: TextStyle(
+              fontSize: 22,
+              fontWeight: FontWeight.w700,
+              color: _text,
+            ),
+          ),
+          const Spacer(),
+          Text(
+            lado,
+            style: TextStyle(
+              fontSize: 12,
+              letterSpacing: ladoVerde ? 0 : 0.5,
+              fontWeight: FontWeight.w600,
+              color: ladoVerde ? _green : _muted,
+            ),
+          ),
+        ],
+      );
+
+  InputDecoration _deco({String? hint, IconData? icon, Widget? suffix}) =>
+      InputDecoration(
+        filled: true,
+        fillColor: _fieldColor,
+        hintText: hint,
+        hintStyle: TextStyle(fontSize: 16, color: _muted),
+        contentPadding: const EdgeInsets.symmetric(
+          horizontal: 12,
+          vertical: 16,
+        ),
+        prefixIcon: icon == null ? null : Icon(icon, color: _muted),
+        suffixIcon: suffix,
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(8),
+          borderSide: BorderSide.none,
+        ),
+      );
+
+  Widget _passField({
+    required TextEditingController controller,
+    required bool hide,
+    required VoidCallback onToggle,
+    required IconData icon,
+    String? hint,
+    ValueChanged<String>? onChanged,
+  }) {
+    return TextField(
+      controller: controller,
+      obscureText: hide,
+      onChanged: onChanged,
+      style: TextStyle(fontSize: 16, color: _text),
+      decoration: _deco(
+        hint: hint,
+        icon: icon,
+        suffix: IconButton(
+          onPressed: onToggle,
+          icon: Icon(
+            hide ? Icons.visibility_outlined : Icons.visibility_off_outlined,
+            color: _muted,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _secondaryButton({
+    required String texto,
+    required IconData icono,
+    required VoidCallback? onTap,
+    bool loading = false,
+    double height = 52,
+  }) {
+    return GestureDetector(
+      onTap: loading ? null : onTap,
+      child: Container(
+        height: height,
+        decoration: BoxDecoration(
+          color: _chip,
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            if (loading)
+              SizedBox(
+                width: 20,
+                height: 20,
+                child: CircularProgressIndicator(strokeWidth: 2, color: _green),
+              )
+            else
+              Icon(icono, size: 22, color: _green),
+            const SizedBox(width: 8),
+            Text(
+              texto,
+              style: TextStyle(
+                fontSize: 14,
+                fontWeight: FontWeight.w700,
+                color: _green,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _themeTile({
+    required bool oscuro,
+    required String titulo,
+    required String subtitulo,
+  }) {
+    final selected = _isDark == oscuro;
+    return Expanded(
+      child: GestureDetector(
+        onTap: () => _elegirTema(oscuro),
+        child: Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: _fieldColor,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: selected ? _green : Colors.transparent,
+              width: 2,
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Container(
+                    width: 34,
+                    height: 34,
+                    decoration: BoxDecoration(
+                      color: oscuro ? const Color(0xFF2B2B2B) : Colors.white,
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Icon(
+                      oscuro ? Icons.dark_mode : Icons.light_mode,
+                      size: 20,
+                      color: oscuro ? Colors.white : const Color(0xFFE0A100),
+                    ),
+                  ),
+                  Icon(
+                    selected
+                        ? Icons.check_circle
+                        : Icons.radio_button_unchecked,
+                    size: 22,
+                    color: selected ? _green : _muted,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 22),
+              Text(titulo, style: TextStyle(fontSize: 16, color: _text)),
+              const SizedBox(height: 2),
+              Text(subtitulo, style: TextStyle(fontSize: 12, color: _muted)),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _avatar() {
+    return Container(
+      width: 110,
+      height: 110,
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        color: const Color(0xFF005A2B),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: const Color(0xFF1F8A47), width: 3),
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(13),
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            _fotoBase64 != null
+                ? Image.memory(
+                    base64Decode(_fotoBase64!),
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, __, ___) => _avatarVacio(),
+                  )
+                : _avatarVacio(),
+
+            if (_subiendoFoto)
+              Container(
+                color: Colors.black45,
+                child: const Center(
+                  child: CircularProgressIndicator(
+                    strokeWidth: 3,
+                    color: Colors.white,
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _avatarVacio() => Container(
+    color: const Color(0xFFD5F8D9),
+    child: const Icon(Icons.person, size: 64, color: Color(0xFF005A2B)),
+  );
+
+  // ───────────────────────── Build ─────────────────────────
+
   @override
   Widget build(BuildContext context) {
-    // Evaluación simple de la nueva contraseña
-    final newPass = _newPassController.text;
-    final hasMinLength = newPass.length >= 8;
-    final hasAlphanumeric =
-        RegExp(r'[A-Za-z]').hasMatch(newPass) &&
-        RegExp(r'[0-9]').hasMatch(newPass);
-    final strength = newPass.isEmpty
-        ? 0
-        : (hasMinLength ? 1 : 0) +
-              (hasAlphanumeric ? 1 : 0) +
-              (newPass.length >= 12 ? 1 : 0);
-    final strengthLabel = strength == 0
-        ? 'Sin evaluar'
-        : strength == 1
-        ? 'Débil'
-        : strength == 2
-        ? 'Media'
-        : 'Fuerte';
+    final strength = _strength;
+    final correo = _auth.usuarioActual?.email ?? '';
 
     return Scaffold(
-      // ======================= APP BAR =======================
       appBar: AppBar(
         surfaceTintColor: Colors.transparent,
         elevation: 1,
@@ -62,949 +518,512 @@ class _ConfiguracionScreenState extends State<ConfiguracionScreen> {
           style: TextStyle(
             fontSize: 20,
             fontWeight: FontWeight.w700,
-            color: Color(0xFF1C1C1C),
+            color: _text,
           ),
         ),
       ),
-
-      // ======================= BODY =======================
       body: SafeArea(
-        child: ListView(
-          padding: EdgeInsets.fromLTRB(20, 16, 20, 24),
-          children: [
-            // ---------- Foto de perfil ----------
-            Center(
-              child: Stack(
-                clipBehavior: Clip.none,
+        child: _cargando
+            ? const Center(child: CircularProgressIndicator())
+            : ListView(
+                padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
                 children: [
-                  Container(
-                    width: 110,
-                    height: 110,
-                    padding: EdgeInsets.all(3),
-                    decoration: BoxDecoration(
-                      color: Color(0xFF005A2B),
-                      borderRadius: BorderRadius.circular(18),
-                      border: Border.all(color: Color(0xFF1F8A47), width: 3),
-                    ),
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(13),
-                      // Reemplazar por Image.asset / Image.network
-                      child: Container(
-                        color: Color(0xFFD5F8D9),
-                        child: Icon(
-                          Icons.person,
-                          size: 64,
-                          color: Color(0xFF005A2B),
-                        ),
-                      ),
-                    ),
-                  ),
-                  Positioned(
-                    right: 4,
-                    bottom: 4,
-                    child: Container(
-                      width: 36,
-                      height: 36,
-                      decoration: BoxDecoration(
-                        color: Color(0xFF005A2B),
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: Icon(
-                        Icons.photo_camera_outlined,
-                        size: 20,
-                        color: Colors.white,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            SizedBox(height: 8),
-            Center(
-              child: Container(
-                padding: EdgeInsets.symmetric(horizontal: 12, vertical: 3),
-                decoration: BoxDecoration(
-                  color: Color(0xFFE4E7E1),
-                  borderRadius: BorderRadius.circular(20),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.circle, size: 8, color: Color(0xFF3D7A52)),
-                    SizedBox(width: 6),
-                    Text(
-                      'Docente Titular',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        color: Color(0xFF3D7A52),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            SizedBox(height: 6),
-            Text(
-              'JPG o PNG máx. 5MB. Fotografía\ninstitucional oficial recomendada.',
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                fontSize: 14,
-                height: 1.4,
-                color: Color(0xFF555B55),
-              ),
-            ),
-            SizedBox(height: 14),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                GestureDetector(
-                  onTap: () {},
-                  child: Container(
-                    padding: EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                    decoration: BoxDecoration(
-                      color: Color(0xFFE4E7E1),
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: Row(
+                  // ---------- Foto de perfil ----------
+                  Center(
+                    child: Stack(
+                      clipBehavior: Clip.none,
                       children: [
-                        Icon(
-                          Icons.cloud_upload_outlined,
-                          size: 20,
-                          color: Color(0xFF005A2B),
-                        ),
-                        SizedBox(width: 8),
-                        Text(
-                          'Subir nueva foto',
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w700,
-                            color: Color(0xFF005A2B),
+                        _avatar(),
+                        Positioned(
+                          right: 4,
+                          bottom: 4,
+                          child: GestureDetector(
+                            onTap: _subiendoFoto ? null : _subirFoto,
+                            child: Container(
+                              width: 36,
+                              height: 36,
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF005A2B),
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: const Icon(
+                                Icons.photo_camera_outlined,
+                                size: 20,
+                                color: Colors.white,
+                              ),
+                            ),
                           ),
                         ),
                       ],
                     ),
                   ),
-                ),
-                SizedBox(width: 12),
-                TextButton(
-                  onPressed: () {},
-                  child: Text(
-                    'Eliminar',
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w700,
-                      color: Color(0xFFC4001D),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            SizedBox(height: 24),
-
-            // ---------- Datos de cuenta (encabezado) ----------
-            Row(
-              children: [
-                Icon(Icons.circle, size: 10, color: Color(0xFF005A2B)),
-                SizedBox(width: 8),
-                Text(
-                  'Datos de Cuenta',
-                  style: TextStyle(
-                    fontSize: 22,
-                    fontWeight: FontWeight.w700,
-                    color: Color(0xFF1C1C1C),
-                  ),
-                ),
-                Spacer(),
-                Text(
-                  'SIGA ACADÉMICO',
-                  style: TextStyle(
-                    fontSize: 12,
-                    letterSpacing: 0.5,
-                    fontWeight: FontWeight.w600,
-                    color: Color(0xFF6B716B),
-                  ),
-                ),
-              ],
-            ),
-            SizedBox(height: 12),
-
-            // ---------- Datos de cuenta (tarjeta) ----------
-            Container(
-              padding: EdgeInsets.all(16),
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(10),
-                boxShadow: [
-                  BoxShadow(
-                    color: Color(0x14000000),
-                    blurRadius: 8,
-                    offset: Offset(0, 2),
-                  ),
-                ],
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Nombre de Usuario / Nombre Completo',
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
-                      color: Color(0xFF1C1C1C),
-                    ),
-                  ),
-                  SizedBox(height: 8),
-                  TextField(
-                    controller: _nameController,
-                    style: TextStyle(fontSize: 16, color: Color(0xFF1C1C1C)),
-                    decoration: InputDecoration(
-                      filled: true,
-                      fillColor: Color(0xFFF1F2EC),
-                      contentPadding: EdgeInsets.symmetric(
+                  const SizedBox(height: 8),
+                  Center(
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
                         horizontal: 12,
-                        vertical: 16,
+                        vertical: 3,
                       ),
-                      prefixIcon: Icon(
-                        Icons.person_outline,
-                        color: Color(0xFF555B55),
+                      decoration: BoxDecoration(
+                        color: _chip,
+                        borderRadius: BorderRadius.circular(20),
                       ),
-                      suffixIcon: IconButton(
-                        onPressed: () =>
-                            setState(() => _nameController.clear()),
-                        icon: Icon(
-                          Icons.cancel_outlined,
-                          color: Color(0xFF555B55),
-                        ),
-                      ),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(8),
-                        borderSide: BorderSide.none,
-                      ),
-                    ),
-                  ),
-                  SizedBox(height: 16),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text(
-                        'Correo Institucional (No modificable)',
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                          color: Color(0xFF1C1C1C),
-                        ),
-                      ),
-                      Row(
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
                         children: [
-                          Icon(
-                            Icons.verified_outlined,
-                            size: 16,
-                            color: Color(0xFF005A2B),
-                          ),
-                          SizedBox(width: 4),
+                          Icon(Icons.circle, size: 8, color: _green),
+                          const SizedBox(width: 6),
                           Text(
-                            'Verificado',
+                            _rolLabel,
                             style: TextStyle(
                               fontSize: 12,
                               fontWeight: FontWeight.w600,
-                              color: Color(0xFF005A2B),
+                              color: _green,
                             ),
                           ),
                         ],
                       ),
-                    ],
-                  ),
-                  SizedBox(height: 8),
-                  TextFormField(
-                    initialValue: 'c.mendoza@uniamazonia.edu.co',
-                    readOnly: true,
-                    style: TextStyle(fontSize: 16, color: Color(0xFF1C1C1C)),
-                    decoration: InputDecoration(
-                      filled: true,
-                      fillColor: Color(0xFFF1F2EC),
-                      contentPadding: EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 16,
-                      ),
-                      prefixIcon: Icon(
-                        Icons.mail_outline,
-                        color: Color(0xFF555B55),
-                      ),
-                      suffixIcon: Icon(
-                        Icons.lock_outline,
-                        size: 20,
-                        color: Color(0xFF555B55),
-                      ),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(8),
-                        borderSide: BorderSide.none,
-                      ),
                     ),
                   ),
-                ],
-              ),
-            ),
-            SizedBox(height: 24),
-
-            // ---------- Seguridad y contraseña ----------
-            Container(
-              padding: EdgeInsets.all(16),
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(10),
-                boxShadow: [
-                  BoxShadow(
-                    color: Color(0x14000000),
-                    blurRadius: 8,
-                    offset: Offset(0, 2),
+                  const SizedBox(height: 6),
+                  Text(
+                    'JPG o PNG máx. 5MB. Fotografía\ninstitucional oficial recomendada.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(fontSize: 14, height: 1.4, color: _muted),
                   ),
-                ],
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
+                  const SizedBox(height: 14),
                   Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisAlignment: MainAxisAlignment.center,
                     children: [
-                      Container(
-                        width: 40,
-                        height: 40,
-                        decoration: BoxDecoration(
-                          color: Color(0xFF8DF0A0),
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        child: Icon(
-                          Icons.shield_outlined,
-                          size: 22,
-                          color: Color(0xFF005A2B),
+                      GestureDetector(
+                        onTap: _subiendoFoto ? null : _subirFoto,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 16,
+                            vertical: 12,
+                          ),
+                          decoration: BoxDecoration(
+                            color: _chip,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(
+                                Icons.cloud_upload_outlined,
+                                size: 20,
+                                color: _green,
+                              ),
+                              const SizedBox(width: 8),
+                              Text(
+                                'Subir nueva foto',
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w700,
+                                  color: _green,
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
-                      SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
+                      const SizedBox(width: 12),
+                      TextButton(
+                        onPressed: (_fotoBase64 == null || _subiendoFoto)
+                            ? null
+                            : _eliminarFoto,
+                        child: const Text(
+                          'Eliminar',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                            color: Color(0xFFC4001D),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 24),
+
+                  // ---------- Datos de cuenta ----------
+                  _sectionTitle('Datos de Cuenta', 'SIGA ACADÉMICO'),
+                  const SizedBox(height: 12),
+                  _card(
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        _label('Nombre de Usuario'),
+                        const SizedBox(height: 8),
+                        TextField(
+                          controller: _nameController,
+                          style: TextStyle(fontSize: 16, color: _text),
+                          decoration: _deco(
+                            icon: Icons.person_outline,
+                            suffix: IconButton(
+                              onPressed: () =>
+                                  setState(() => _nameController.clear()),
+                              icon: Icon(Icons.cancel_outlined, color: _muted),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 16),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
-                            Text(
-                              'Seguridad y Contraseña',
-                              style: TextStyle(
-                                fontSize: 20,
-                                fontWeight: FontWeight.w600,
-                                color: Color(0xFF1C1C1C),
+                            Flexible(
+                              child: _label(
+                                'Correo Institucional (No modificable)',
                               ),
                             ),
-                            SizedBox(height: 2),
-                            Text(
-                              'Actualiza periódicamente tu clave de acceso al portal institucional.',
-                              style: TextStyle(
-                                fontSize: 14,
-                                height: 1.35,
-                                color: Color(0xFF555B55),
+                            Row(
+                              children: [
+                                Icon(
+                                  Icons.verified_outlined,
+                                  size: 16,
+                                  color: _green,
+                                ),
+                                const SizedBox(width: 4),
+                                Text(
+                                  'Verificado',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                    color: _green,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        TextFormField(
+                          key: ValueKey(correo),
+                          initialValue: correo,
+                          readOnly: true,
+                          style: TextStyle(fontSize: 16, color: _text),
+                          decoration: _deco(
+                            icon: Icons.mail_outline,
+                            suffix: Icon(
+                              Icons.lock_outline,
+                              size: 20,
+                              color: _muted,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 24),
+
+                  // ---------- Seguridad y contraseña ----------
+                  _card(
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Container(
+                              width: 40,
+                              height: 40,
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF8DF0A0),
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: const Icon(
+                                Icons.shield_outlined,
+                                size: 22,
+                                color: Color(0xFF005A2B),
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    'Seguridad y Contraseña',
+                                    style: TextStyle(
+                                      fontSize: 20,
+                                      fontWeight: FontWeight.w600,
+                                      color: _text,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    _auth.tienePassword
+                                        ? 'Actualiza periódicamente tu clave de acceso al portal institucional.'
+                                        : 'Tu cuenta inicia sesión con Microsoft. La contraseña se administra desde tu cuenta institucional.',
+                                    style: TextStyle(
+                                      fontSize: 14,
+                                      height: 1.35,
+                                      color: _muted,
+                                    ),
+                                  ),
+                                ],
                               ),
                             ),
                           ],
                         ),
-                      ),
-                    ],
+                        if (_auth.tienePassword) ...[
+                          const SizedBox(height: 20),
+                          _label('Contraseña actual'),
+                          const SizedBox(height: 8),
+                          _passField(
+                            controller: _currentPassController,
+                            hide: _hideCurrent,
+                            onToggle: () =>
+                                setState(() => _hideCurrent = !_hideCurrent),
+                            icon: Icons.lock_outline,
+                            hint: 'Ingresa tu contraseña actual',
+                          ),
+                          const SizedBox(height: 16),
+                          _label('Nueva contraseña'),
+                          const SizedBox(height: 8),
+                          _passField(
+                            controller: _newPassController,
+                            hide: _hideNew,
+                            onToggle: () =>
+                                setState(() => _hideNew = !_hideNew),
+                            icon: Icons.vpn_key_outlined,
+                            hint: 'Ingresa tu nueva contraseña',
+                            onChanged: (_) => setState(() {}),
+                          ),
+                          const SizedBox(height: 10),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Text(
+                                'Seguridad:',
+                                style: TextStyle(fontSize: 12, color: _muted),
+                              ),
+                              Text(
+                                _strengthLabel,
+                                style: TextStyle(fontSize: 12, color: _muted),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 6),
+                          Row(
+                            children: List.generate(3, (i) {
+                              return Expanded(
+                                child: Container(
+                                  height: 5,
+                                  margin: EdgeInsets.only(left: i == 0 ? 0 : 6),
+                                  decoration: BoxDecoration(
+                                    color: strength > i ? _okGreen : _chip,
+                                    borderRadius: BorderRadius.circular(3),
+                                  ),
+                                ),
+                              );
+                            }),
+                          ),
+                          const SizedBox(height: 12),
+                          Row(
+                            children: [
+                              _requisito('Mínimo 8 caracteres', _hasMinLength),
+                              const SizedBox(width: 20),
+                              _requisito('Alfanumérico', _hasAlphanumeric),
+                            ],
+                          ),
+                          const SizedBox(height: 16),
+                          _label('Confirmar nueva contraseña'),
+                          const SizedBox(height: 8),
+                          _passField(
+                            controller: _confirmPassController,
+                            hide: _hideConfirm,
+                            onToggle: () =>
+                                setState(() => _hideConfirm = !_hideConfirm),
+                            icon: Icons.password,
+                            hint: 'Reescribe tu nueva contraseña',
+                          ),
+                          const SizedBox(height: 12),
+                          _secondaryButton(
+                            texto: 'Actualizar Contraseña',
+                            icono: Icons.lock_reset,
+                            onTap: _cambiarPassword,
+                            loading: _cambiandoPass,
+                          ),
+                        ],
+                      ],
+                    ),
                   ),
-                  SizedBox(height: 20),
+                  const SizedBox(height: 24),
 
-                  // Contraseña actual
-                  Text(
-                    'Contraseña actual',
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
-                      color: Color(0xFF1C1C1C),
-                    ),
+                  // ---------- Apariencia ----------
+                  _sectionTitle(
+                    'Apariencia',
+                    'Personalización',
+                    ladoVerde: true,
                   ),
-                  SizedBox(height: 8),
-                  TextField(
-                    controller: _currentPassController,
-                    obscureText: _hideCurrent,
-                    decoration: InputDecoration(
-                      filled: true,
-                      fillColor: Color(0xFFF1F2EC),
-                      contentPadding: EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 16,
-                      ),
-                      prefixIcon: Icon(
-                        Icons.lock_outline,
-                        color: Color(0xFF555B55),
-                      ),
-                      suffixIcon: IconButton(
-                        onPressed: () =>
-                            setState(() => _hideCurrent = !_hideCurrent),
-                        icon: Icon(
-                          _hideCurrent
-                              ? Icons.visibility_outlined
-                              : Icons.visibility_off_outlined,
-                          color: Color(0xFF555B55),
-                        ),
-                      ),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(8),
-                        borderSide: BorderSide.none,
-                      ),
-                    ),
-                  ),
-                  SizedBox(height: 16),
-
-                  // Nueva contraseña
-                  Text(
-                    'Nueva contraseña',
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
-                      color: Color(0xFF1C1C1C),
-                    ),
-                  ),
-                  SizedBox(height: 8),
-                  TextField(
-                    controller: _newPassController,
-                    obscureText: _hideNew,
-                    onChanged: (_) => setState(() {}),
-                    style: TextStyle(fontSize: 16, color: Color(0xFF1C1C1C)),
-                    decoration: InputDecoration(
-                      filled: true,
-                      fillColor: Color(0xFFF1F2EC),
-                      hintText: 'Ingresa tu nueva contraseña',
-                      hintStyle: TextStyle(
-                        fontSize: 16,
-                        color: Color(0xFF555B55),
-                      ),
-                      contentPadding: EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 16,
-                      ),
-                      prefixIcon: Icon(
-                        Icons.vpn_key_outlined,
-                        color: Color(0xFF555B55),
-                      ),
-                      suffixIcon: IconButton(
-                        onPressed: () => setState(() => _hideNew = !_hideNew),
-                        icon: Icon(
-                          _hideNew
-                              ? Icons.visibility_outlined
-                              : Icons.visibility_off_outlined,
-                          color: Color(0xFF555B55),
-                        ),
-                      ),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(8),
-                        borderSide: BorderSide.none,
-                      ),
-                    ),
-                  ),
-                  SizedBox(height: 10),
-
-                  // Indicador de seguridad
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text(
-                        'Seguridad:',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: Color(0xFF6B716B),
-                        ),
-                      ),
-                      Text(
-                        strengthLabel,
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: Color(0xFF6B716B),
-                        ),
-                      ),
-                    ],
-                  ),
-                  SizedBox(height: 6),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Container(
-                          height: 5,
-                          decoration: BoxDecoration(
-                            color: strength >= 1
-                                ? Color(0xFF00843D)
-                                : Color(0xFFE4E7E1),
-                            borderRadius: BorderRadius.circular(3),
+                  const SizedBox(height: 12),
+                  _card(
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        _label('Tema de la Aplicación'),
+                        const SizedBox(height: 6),
+                        Text(
+                          'Selecciona el modo visual para tus consultas de aula y notas.',
+                          style: TextStyle(
+                            fontSize: 14,
+                            height: 1.4,
+                            color: _muted,
                           ),
                         ),
-                      ),
-                      SizedBox(width: 6),
-                      Expanded(
-                        child: Container(
-                          height: 5,
-                          decoration: BoxDecoration(
-                            color: strength >= 2
-                                ? Color(0xFF00843D)
-                                : Color(0xFFE4E7E1),
-                            borderRadius: BorderRadius.circular(3),
-                          ),
+                        const SizedBox(height: 16),
+                        Row(
+                          children: [
+                            _themeTile(
+                              oscuro: false,
+                              titulo: 'Modo Claro',
+                              subtitulo: 'Predeterminado',
+                            ),
+                            const SizedBox(width: 12),
+                            _themeTile(
+                              oscuro: true,
+                              titulo: 'Modo Oscuro',
+                              subtitulo: 'Alto descanso visual',
+                            ),
+                          ],
                         ),
-                      ),
-                      SizedBox(width: 6),
-                      Expanded(
-                        child: Container(
-                          height: 5,
-                          decoration: BoxDecoration(
-                            color: strength >= 3
-                                ? Color(0xFF00843D)
-                                : Color(0xFFE4E7E1),
-                            borderRadius: BorderRadius.circular(3),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  SizedBox(height: 12),
-                  Row(
-                    children: [
-                      Icon(
-                        hasMinLength
-                            ? Icons.check_circle
-                            : Icons.radio_button_unchecked,
-                        size: 18,
-                        color: hasMinLength
-                            ? Color(0xFF00843D)
-                            : Color(0xFF6B716B),
-                      ),
-                      SizedBox(width: 6),
-                      Text(
-                        'Mínimo 8 caracteres',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: Color(0xFF6B716B),
-                        ),
-                      ),
-                      SizedBox(width: 20),
-                      Icon(
-                        hasAlphanumeric
-                            ? Icons.check_circle
-                            : Icons.radio_button_unchecked,
-                        size: 18,
-                        color: hasAlphanumeric
-                            ? Color(0xFF00843D)
-                            : Color(0xFF6B716B),
-                      ),
-                      SizedBox(width: 6),
-                      Text(
-                        'Alfanumérico',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: Color(0xFF6B716B),
-                        ),
-                      ),
-                    ],
-                  ),
-                  SizedBox(height: 16),
-
-                  // Confirmar contraseña
-                  Text(
-                    'Confirmar nueva contraseña',
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
-                      color: Color(0xFF1C1C1C),
+                      ],
                     ),
                   ),
-                  SizedBox(height: 8),
-                  TextField(
-                    controller: _confirmPassController,
-                    obscureText: _hideConfirm,
-                    style: TextStyle(fontSize: 16, color: Color(0xFF1C1C1C)),
-                    decoration: InputDecoration(
-                      filled: true,
-                      fillColor: Color(0xFFF1F2EC),
-                      hintText: 'Reescribe tu nueva contraseña',
-                      hintStyle: TextStyle(
-                        fontSize: 16,
-                        color: Color(0xFF555B55),
-                      ),
-                      contentPadding: EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 16,
-                      ),
-                      prefixIcon: Icon(
-                        Icons.password,
-                        color: Color(0xFF555B55),
-                      ),
-                      suffixIcon: IconButton(
-                        onPressed: () =>
-                            setState(() => _hideConfirm = !_hideConfirm),
-                        icon: Icon(
-                          _hideConfirm
-                              ? Icons.visibility_outlined
-                              : Icons.visibility_off_outlined,
-                          color: Color(0xFF555B55),
+                  const SizedBox(height: 20),
+
+                  // ---------- Marcación de asistencia ----------
+                  _card(
+                    Row(
+                      children: [
+                        Container(
+                          width: 36,
+                          height: 36,
+                          decoration: BoxDecoration(
+                            color: _chip,
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: Icon(
+                            Icons.how_to_reg_outlined,
+                            size: 20,
+                            color: _green,
+                          ),
                         ),
-                      ),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(8),
-                        borderSide: BorderSide.none,
-                      ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'Marcación de Asistencia',
+                                style: TextStyle(
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w600,
+                                  color: _text,
+                                ),
+                              ),
+                              Text(
+                                'Recordatorios para firma de lista en cada sesión.',
+                                style: TextStyle(
+                                  fontSize: 14,
+                                  height: 1.35,
+                                  color: _muted,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Switch(
+                          value: _reminders,
+                          onChanged: (v) => setState(() => _reminders = v),
+                          activeColor: Colors.white,
+                          activeTrackColor: const Color(0xFF005A2B),
+                          inactiveThumbColor: Colors.white,
+                          inactiveTrackColor: _dark
+                              ? const Color(0xFF3A423C)
+                              : const Color(0xFFC9CEC6),
+                        ),
+                      ],
                     ),
                   ),
-                  SizedBox(height: 12),
+                  const SizedBox(height: 28),
 
-                  // Botón actualizar contraseña
+                  // ---------- Guardar / descartar ----------
                   GestureDetector(
-                    onTap: () {},
+                    onTap: _guardando ? null : _guardar,
                     child: Container(
-                      height: 52,
+                      height: 54,
                       decoration: BoxDecoration(
-                        color: Color(0xFFE4E7E1),
+                        color: _okGreen,
                         borderRadius: BorderRadius.circular(8),
+                        boxShadow: const [
+                          BoxShadow(
+                            color: Color(0x33000000),
+                            blurRadius: 8,
+                            offset: Offset(0, 3),
+                          ),
+                        ],
                       ),
                       child: Row(
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
-                          Icon(
-                            Icons.lock_reset,
-                            size: 22,
-                            color: Color(0xFF005A2B),
-                          ),
-                          SizedBox(width: 8),
-                          Text(
-                            'Actualizar Contraseña',
+                          if (_guardando)
+                            const SizedBox(
+                              width: 22,
+                              height: 22,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2.5,
+                                color: Colors.white,
+                              ),
+                            )
+                          else
+                            const Icon(
+                              Icons.save_outlined,
+                              size: 22,
+                              color: Colors.white,
+                            ),
+                          const SizedBox(width: 8),
+                          const Text(
+                            'Guardar Cambios',
                             style: TextStyle(
-                              fontSize: 14,
+                              fontSize: 16,
                               fontWeight: FontWeight.w700,
-                              color: Color(0xFF005A2B),
+                              color: Colors.white,
                             ),
                           ),
                         ],
                       ),
                     ),
                   ),
-                ],
-              ),
-            ),
-            SizedBox(height: 24),
-
-            // ---------- Apariencia (encabezado) ----------
-            Row(
-              children: [
-                Icon(Icons.circle, size: 10, color: Color(0xFF005A2B)),
-                SizedBox(width: 8),
-                Text(
-                  'Apariencia',
-                  style: TextStyle(
-                    fontSize: 22,
-                    fontWeight: FontWeight.w700,
-                    color: Color(0xFF1C1C1C),
-                  ),
-                ),
-                Spacer(),
-                Text(
-                  'Personalización',
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: Color(0xFF005A2B),
-                  ),
-                ),
-              ],
-            ),
-            SizedBox(height: 12),
-
-            // ---------- Apariencia (tarjeta) ----------
-            Container(
-              padding: EdgeInsets.all(16),
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(10),
-                boxShadow: [
-                  BoxShadow(
-                    color: Color(0x14000000),
-                    blurRadius: 8,
-                    offset: Offset(0, 2),
-                  ),
-                ],
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Tema de la Aplicación',
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
-                      color: Color(0xFF1C1C1C),
-                    ),
-                  ),
-                  SizedBox(height: 6),
-                  Text(
-                    'Selecciona el modo visual para tus consultas de aula y notas.',
-                    style: TextStyle(
-                      fontSize: 14,
-                      height: 1.4,
-                      color: Color(0xFF555B55),
-                    ),
-                  ),
-                  SizedBox(height: 16),
-                  Row(
-                    children: [
-                      // Modo claro
-                      Expanded(
-                        child: GestureDetector(
-                          onTap: () => setState(() => _isDark = false),
-                          child: Container(
-                            padding: EdgeInsets.all(12),
-                            decoration: BoxDecoration(
-                              color: Color(0xFFF1F2EC),
-                              borderRadius: BorderRadius.circular(10),
-                              border: Border.all(
-                                color: !_isDark
-                                    ? Color(0xFF005A2B)
-                                    : Colors.transparent,
-                                width: 2,
-                              ),
-                            ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Row(
-                                  mainAxisAlignment:
-                                      MainAxisAlignment.spaceBetween,
-                                  children: [
-                                    Container(
-                                      width: 34,
-                                      height: 34,
-                                      decoration: BoxDecoration(
-                                        color: Colors.white,
-                                        borderRadius: BorderRadius.circular(6),
-                                      ),
-                                      child: Icon(
-                                        Icons.light_mode,
-                                        size: 20,
-                                        color: Color(0xFFE0A100),
-                                      ),
-                                    ),
-                                    if (!_isDark)
-                                      Icon(
-                                        Icons.check_circle,
-                                        size: 22,
-                                        color: Color(0xFF005A2B),
-                                      ),
-                                  ],
-                                ),
-                                SizedBox(height: 22),
-                                Text(
-                                  'Modo Claro',
-                                  style: TextStyle(
-                                    fontSize: 16,
-                                    color: Color(0xFF1C1C1C),
-                                  ),
-                                ),
-                                SizedBox(height: 2),
-                                Text(
-                                  'Predeterminado',
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color: Color(0xFF6B716B),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
+                  const SizedBox(height: 8),
+                  Center(
+                    child: TextButton(
+                      onPressed: _descartar,
+                      child: Text(
+                        'Descartar cambios',
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                          color: _muted,
                         ),
                       ),
-                      SizedBox(width: 12),
-                      // Modo oscuro
-                      Expanded(
-                        child: GestureDetector(
-                          onTap: () => setState(() => _isDark = true),
-                          child: Container(
-                            padding: EdgeInsets.all(12),
-                            decoration: BoxDecoration(
-                              color: Color(0xFFF1F2EC),
-                              borderRadius: BorderRadius.circular(10),
-                              border: Border.all(
-                                color: _isDark
-                                    ? Color(0xFF005A2B)
-                                    : Colors.transparent,
-                                width: 2,
-                              ),
-                            ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Row(
-                                  mainAxisAlignment:
-                                      MainAxisAlignment.spaceBetween,
-                                  children: [
-                                    Container(
-                                      width: 34,
-                                      height: 34,
-                                      decoration: BoxDecoration(
-                                        color: Color(0xFF2B2B2B),
-                                        borderRadius: BorderRadius.circular(6),
-                                      ),
-                                      child: Icon(
-                                        Icons.dark_mode,
-                                        size: 20,
-                                        color: Colors.white,
-                                      ),
-                                    ),
-                                    Icon(
-                                      _isDark
-                                          ? Icons.check_circle
-                                          : Icons.radio_button_unchecked,
-                                      size: 22,
-                                      color: _isDark
-                                          ? Color(0xFF005A2B)
-                                          : Color(0xFF6B716B),
-                                    ),
-                                  ],
-                                ),
-                                SizedBox(height: 22),
-                                Text(
-                                  'Modo Oscuro',
-                                  style: TextStyle(
-                                    fontSize: 16,
-                                    color: Color(0xFF1C1C1C),
-                                  ),
-                                ),
-                                SizedBox(height: 2),
-                                Text(
-                                  'Alto descanso visual',
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color: Color(0xFF6B716B),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
+                    ),
                   ),
                 ],
               ),
-            ),
-            SizedBox(height: 20),
-
-            // ---------- Marcación de asistencia ----------
-            Container(
-              padding: EdgeInsets.all(16),
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(10),
-                boxShadow: [
-                  BoxShadow(
-                    color: Color(0x14000000),
-                    blurRadius: 8,
-                    offset: Offset(0, 2),
-                  ),
-                ],
-              ),
-              child: Row(
-                children: [
-                  Container(
-                    width: 36,
-                    height: 36,
-                    decoration: BoxDecoration(
-                      color: Color(0xFFE4E7E1),
-                      borderRadius: BorderRadius.circular(6),
-                    ),
-                    child: Icon(
-                      Icons.how_to_reg_outlined,
-                      size: 20,
-                      color: Color(0xFF3D7A52),
-                    ),
-                  ),
-                  SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'Marcación de Asistencia',
-                          style: TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w600,
-                            color: Color(0xFF1C1C1C),
-                          ),
-                        ),
-                        Text(
-                          'Recordatorios para firma de lista en cada sesión.',
-                          style: TextStyle(
-                            fontSize: 14,
-                            height: 1.35,
-                            color: Color(0xFF555B55),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  SizedBox(width: 8),
-                  Switch(
-                    value: _reminders,
-                    onChanged: (value) => setState(() => _reminders = value),
-                    activeColor: Colors.white,
-                    activeTrackColor: Color(0xFF005A2B),
-                    inactiveThumbColor: Colors.white,
-                    inactiveTrackColor: Color(0xFFC9CEC6),
-                  ),
-                ],
-              ),
-            ),
-            SizedBox(height: 28),
-
-            // ---------- Guardar / descartar ----------
-            GestureDetector(
-              onTap: () {},
-              child: Container(
-                height: 54,
-                decoration: BoxDecoration(
-                  color: Color(0xFF00843D),
-                  borderRadius: BorderRadius.circular(8),
-                  boxShadow: [
-                    BoxShadow(
-                      color: Color(0x33000000),
-                      blurRadius: 8,
-                      offset: Offset(0, 3),
-                    ),
-                  ],
-                ),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Icon(Icons.save_outlined, size: 22, color: Colors.white),
-                    SizedBox(width: 8),
-                    Text(
-                      'Guardar Cambios',
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w700,
-                        color: Colors.white,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            SizedBox(height: 8),
-            Center(
-              child: TextButton(
-                onPressed: () => Navigator.of(context).maybePop(),
-                child: Text(
-                  'Descartar cambios',
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w600,
-                    color: Color(0xFF6B716B),
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ),
       ),
     );
   }
+
+  Widget _requisito(String texto, bool ok) => Row(
+    children: [
+      Icon(
+        ok ? Icons.check_circle : Icons.radio_button_unchecked,
+        size: 18,
+        color: ok ? _okGreen : _muted,
+      ),
+      const SizedBox(width: 6),
+      Text(texto, style: TextStyle(fontSize: 12, color: _muted)),
+    ],
+  );
 }
